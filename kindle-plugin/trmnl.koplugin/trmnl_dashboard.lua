@@ -32,7 +32,16 @@ function Board.install(Plugin)
         -- Repaint the existing local image/placeholder through KOReader's stack.
         -- No blank rectangle, server request, global UI mutation, or extra timer.
         require("ui/uimanager"):setDirty(self.image_widget, "ui")
+        self.quiet_image_pending = false
         return true
+    end
+    function Plugin:flushQuietImage()
+        -- The loop ended after a quiet draw but before the sleep refresh.
+        if not self.quiet_image_pending then return end
+        self.quiet_image_pending = false
+        if self.image_widget then
+            require("ui/uimanager"):setDirty(self.image_widget, self.settings.refresh_type or "ui")
+        end
     end
     function Plugin:refreshBoardNow()
         if not self.rtc_loop.active then self:fetchAndDisplay(true); return end

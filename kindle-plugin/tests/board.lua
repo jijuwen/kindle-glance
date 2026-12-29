@@ -109,5 +109,16 @@ plugin:showConfigDialog()
 local fields=package.loaded["ui/uimanager"].last_widget.fields
 check(#fields==4,"server configuration no longer exposes conflicting legacy refresh interval")
 
+-- Only power-saving mode may leave the panel refresh to sleep entry.
+local real_fetch,quiet_flag=plugin.performRtcFetch,nil
+plugin.performRtcFetch=function(_,_,quiet) quiet_flag=quiet;return true end
+for _,name in ipairs({"sleep","awake"}) do
+    plugin.rtc_loop.mode=name;plugin.rtc_loop.fetch(function() end)
+    check(quiet_flag==(name=="sleep"),"quiet drawing is limited to power-saving mode")
+end
+plugin.rtc_loop.mode="sleep";plugin.rtc_refresh.fetch(function() end)
+check(not quiet_flag,"one-shot self-test still refreshes immediately")
+plugin.performRtcFetch,plugin.rtc_loop.mode=real_fetch,nil
+
 print("PASS: " .. count .. " board 1.0 checks + loop and stage-1 regression")
 return plugin

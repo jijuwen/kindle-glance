@@ -4,6 +4,19 @@ Badge.__index = Badge
 
 function Badge:new(options) return setmetatable(options, self) end
 
+-- Let UIManager repaint its framebuffer without updating the e-ink panel. When
+-- widgets are dirty and no refresh is queued, UIManager adds a full-screen
+-- "partial" refresh, and periodically promotes that one to a flashing "full".
+-- A queued 1x1 region prevents this; KOReader's Kindle driver discards it.
+function Badge.repaintSilently(ui)
+    ui:setDirty(nil, "ui", require("ui/geometry"):new{x = 0, y = 0, w = 1, h = 1})
+end
+
+-- "waking" is only set while our own RTC alarm is leaving the screensaver.
+function Badge:isAutomaticWake()
+    return self.owner.active and self.owner.result and self.owner.result.state == "waking" or false
+end
+
 function Badge:install()
     if self.installed then return end
     local ss = require("ui/screensaver")
@@ -20,8 +33,12 @@ function Badge:install()
     end
     self.close_hook = function(s, ...)
         if self.widget then
+            local quiet = self:isAutomaticWake()
             self.ui:close(self.widget)
             self.widget = nil
+            -- Kindle's wake handler queues its own full refresh when this returns
+            -- true, so an automatic wake must not report the close.
+            if quiet then self.repaintSilently(self.ui); return end
             return true
         end
         return self.original_close(s, ...)
@@ -86,6 +103,17 @@ function Badge:show(ss)
         self.owner:cancel("tap_exit")
         if self.on_exit then self.on_exit() end
         return true
+    end
+    -- The stock handler starts with a full refresh. Skip only that on an automatic
+    -- wake: the sleep entry at the end of the round does the one full refresh.
+    local close_widget = widget.onCloseWidget
+    widget.onCloseWidget = function(w, ...)
+        if not self:isAutomaticWake() then
+            if close_widget then return close_widget(w, ...) end
+            return
+        end
+        self.ui:broadcastEvent(require("ui/event"):new("OutOfScreenSaver"))
+        ss:cleanup()
     end
     Device.screen_saver_mode = true
     Device.orig_rotation_mode = nil

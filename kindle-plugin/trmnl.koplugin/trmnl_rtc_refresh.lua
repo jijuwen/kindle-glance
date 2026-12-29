@@ -3,6 +3,13 @@ local Runner = {}
 Runner.__index = Runner
 local Diagnostics = require("trmnl_diagnostics")
 
+-- Poll the radio often so the board can sleep, and repaint over the system's
+-- airplane icon, soon after Wi-Fi is off. The time limit (9 s) and the spacing of
+-- the disable requests (3 s) are unchanged; only the checks are more frequent.
+local WIFI_OFF_POLL = 0.5
+local WIFI_OFF_CHECKS_PER_REQUEST = 6
+local WIFI_OFF_MAX_CHECKS = 18
+
 function Runner:new(options)
     local self = setmetatable(options, Runner)
     self.now = self.now or os.time
@@ -184,23 +191,25 @@ function Runner:_finish(outcome)
     self.result.outcome = outcome == true and "updated" or (outcome or "fetch_failed")
     self.result.state = "closing_wifi"
     self:mark("fetch_finished_at")
-    self.close_attempts = 0
+    self.close_checks = 0
     local ok = pcall(function() self.network:disableWifi(nil, false) end)
     if not ok then self.logger.warn("TRMNL RTC2: Wi-Fi disable request failed") end
-    self:_later(3, function() self:_checkWifiOff() end)
+    self:_later(WIFI_OFF_POLL, function() self:_checkWifiOff() end)
 end
 
 function Runner:_checkWifiOff()
     if self.result.state ~= "closing_wifi" then return end
+    self.close_checks = self.close_checks + 1
     local ok, on = pcall(function() return self.network:isWifiOn() end)
     if ok and on == false then
         self.wifi_owned = false
         self:mark("wifi_off_at")
         self:_resleep()
-    elseif self.close_attempts < 2 then
-        self.close_attempts = self.close_attempts + 1
-        pcall(function() self.network:disableWifi(nil, false) end)
-        self:_later(3, function() self:_checkWifiOff() end)
+    elseif self.close_checks < WIFI_OFF_MAX_CHECKS then
+        if self.close_checks % WIFI_OFF_CHECKS_PER_REQUEST == 0 then
+            pcall(function() self.network:disableWifi(nil, false) end)
+        end
+        self:_later(WIFI_OFF_POLL, function() self:_checkWifiOff() end)
     else
         -- Still request sleep after a failed cleanup, but report radio state honestly.
         self:mark("wifi_off_failed", true)

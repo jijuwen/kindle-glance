@@ -95,6 +95,25 @@ for i=1,50 do f.fire() end
 check(f.loop.active and #f.loop.history == 48 and f.loop.history[48].cycle == 51, "continuous operation has bounded 48-cycle storage")
 f.loop:cancel("interrupted")
 
+-- Radio-off confirmation: quick checks, same 9 s limit and 3 s between requests.
+for _, case in ipairs({{off=0, slept=0.5, requests=1}, {off=1.2, slept=1.5, requests=1}, {off=4, slept=4, requests=2},
+        {off=nil, slept=9, requests=3}}) do
+    f = fixture()
+    local finished, slept, requests = nil, nil, 0
+    f.network.disableWifi = function() requests = requests+1; finished = finished or now end
+    f.network.isWifiOn = function()
+        if finished and case.off and now >= finished+case.off then return false end
+        return f.wifi
+    end
+    local suspend = f.ui.suspend
+    f.ui.suspend = function(...) slept = slept or now; return suspend(...) end
+    f.loop:start(); f.advance(now+40)
+    check(slept-finished == case.slept, "sleep follows confirmed radio-off within half a second, or after 9 s")
+    check(requests == case.requests, "disable is requested at most every three seconds")
+    check((f.loop.history[1].wifi_off_failed == true) == (case.off == nil), "only an unconfirmed shutdown is reported as failed")
+    f.loop:cancel("interrupted")
+end
+
 -- Scoped hook lifecycle and overlay rendering contract, with device drawing stubs.
 local Badge = require("trmnl_sleep_badge")
 local normal_show, normal_close, closed, draws, freed = 0,0,0,0,0

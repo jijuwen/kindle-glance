@@ -88,6 +88,8 @@ local TrmnlDisplay = WidgetContainer:extend {
     image_widget = nil,
     last_image_path = nil,
     last_image_filename = nil,
+    rtc_image_filename = nil, -- server filename of the image in the current RTC slot
+    quiet_image_pending = false, -- drawn without a panel refresh, waiting for sleep
     last_fetch_timestamp = 0,
 
     retry_manager = nil,
@@ -169,9 +171,13 @@ function TrmnlDisplay:init()
         device = Device, ui = UIManager, network = NetworkMgr, logger = board_logger, power_guard = self.power_guard,
         share = require("pluginshare"),
         store = LuaSettings:open(DataStorage:getSettingsDir() .. "/trmnl-loop.lua"),
-        fetch = function(mark) return self:performRtcFetch(mark) end,
+        -- Only sleep mode follows every fetch with the full refresh of sleep entry.
+        fetch = function(mark) return self:performRtcFetch(mark, self.rtc_loop.mode == "sleep") end,
         suspend_seconds = function() return require("ui/time").to_number(Device.last_suspend_time or 0) end,
-        on_stopped = function() if self.sleep_badge then self.sleep_badge:uninstall() end end,
+        on_stopped = function()
+            if self.sleep_badge then self.sleep_badge:uninstall() end
+            self:flushQuietImage()
+        end,
     }
     menu.pin(require("ui/elements/filemanager_menu_order"))
 
@@ -484,7 +490,11 @@ function TrmnlDisplay:downloadImage(image_url, filepath)
     return true
 end
 
-function TrmnlDisplay:displayImage(image_path)
+--[[--
+@tparam string image_path Local image file
+@tparam bool quiet Paint without refreshing the e-ink panel; sleep entry refreshes it
+]]
+function TrmnlDisplay:displayImage(image_path, quiet)
     -- NOTE: Keep old image visible while rendering new one
     -- Only close it if we successfully render the replacement
     -- This prevents empty screens during network/rendering errors
@@ -529,6 +539,7 @@ function TrmnlDisplay:displayImage(image_path)
             h = screen_height,
         },
         image,
+        image_path = image_path,
     }
 
     -- Add tap handler to close the image
@@ -584,6 +595,13 @@ function TrmnlDisplay:displayImage(image_path)
 
     -- Add widget to UIManager's display stack
     UIManager:show(self.image_widget)
+
+    self.quiet_image_pending = quiet == true
+    if quiet then
+        require("trmnl_sleep_badge").repaintSilently(UIManager)
+        logger.info("TRMNL: Image drawn, panel refresh left to sleep entry")
+        return true
+    end
 
     --[[--
     E-ink refresh optimization
@@ -839,6 +857,8 @@ function TrmnlDisplay:downloadImageIfNeeded(response)
     -- Image changed, clean up old file before downloading new one
     logger.info("TRMNL: Image changed, downloading:", filename)
     self:showProgress("Downloading new screen...", filename)
+    -- last_image_path is about to leave the RTC slots.
+    self.rtc_image_filename = nil
 
     if self.last_image_path and self.last_image_path ~= image_path then
         logger.info("TRMNL: Removing old image file:", self.last_image_path)
@@ -1487,7 +1507,22 @@ function TrmnlDisplay:onTrmnlStartInteractive()
     end
 end
 
-function TrmnlDisplay:performRtcFetch(mark)
+-- The board is unchanged: reuse the cached file, but keep the refresh.
+function TrmnlDisplay:reuseRtcImage(filename, quiet)
+    if type(filename) ~= "string" or filename == "" or filename ~= self.rtc_image_filename
+        or not self.last_image_path then return false end
+    local file = io.open(self.last_image_path, "rb")
+    if not file then return false end
+    file:close()
+    if not self.image_widget or self.image_widget.image_path ~= self.last_image_path then
+        return self:displayImage(self.last_image_path, quiet)
+    end
+    self.quiet_image_pending = quiet == true
+    if not quiet then UIManager:setDirty(self.image_widget, self.settings.refresh_type or "ui") end
+    return true
+end
+
+function TrmnlDisplay:performRtcFetch(mark, quiet)
     local socketutil = require("socketutil")
     local old_block, old_total = socketutil.block_timeout, socketutil.total_timeout
     self.rtc_network = true
@@ -1500,6 +1535,11 @@ function TrmnlDisplay:performRtcFetch(mark)
             return "metadata_failed", Diagnostics.localError("metadata", "image_url", "Missing or invalid HTTP(S) image URL")
         end
         mark("metadata_at")
+        if self:reuseRtcImage(response.filename, quiet) then
+            mark("image_reused_at")
+            mark("displayed_at")
+            return true
+        end
         -- Two owned slots preserve the currently displayed image on failures.
         local a = DataStorage:getDataDir() .. "/trmnl-rtc-a.png"
         local target = self.last_image_path ~= a and a or (DataStorage:getDataDir() .. "/trmnl-rtc-b.png")
@@ -1511,12 +1551,13 @@ function TrmnlDisplay:performRtcFetch(mark)
         end
         tmp_path = nil
         mark("downloaded_at")
-        if not self:displayImage(target) then
+        if not self:displayImage(target, quiet) then
             return "render_failed", Diagnostics.localError("image", "render", "Image renderer returned no image")
         end
         self.last_image_path = target
         -- Our fixed slots do not have the server filename used by the manual cache.
         self.last_image_filename = nil
+        self.rtc_image_filename = response.filename
         mark("displayed_at")
         return true
     end)
